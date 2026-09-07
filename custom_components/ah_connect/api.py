@@ -342,6 +342,33 @@ class AhConnectApiClient:
             )
         return receipts
 
+    async def convert_pos_product_ids(
+        self, product_ids: list[int]
+    ) -> dict[int, int]:
+        """Convert receipt/POS product IDs to webshop product IDs."""
+        unique_ids = list(dict.fromkeys(pid for pid in product_ids if pid > 0))
+        if not unique_ids:
+            return {}
+
+        # GraphQL aliases must be static identifiers, so only the validated
+        # positive integer IDs received from AH are interpolated here.
+        fields = " ".join(
+            f"p{index}: productConvertId(sourceId: {product_id})"
+            for index, product_id in enumerate(unique_ids)
+        )
+        data = await self._graphql(f"query Convert {{ {fields} }}")
+
+        converted: dict[int, int] = {}
+        for index, product_id in enumerate(unique_ids):
+            value = data.get(f"p{index}") if isinstance(data, dict) else None
+            try:
+                webshop_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if webshop_id > 0:
+                converted[product_id] = webshop_id
+        return converted
+
     async def get_receipt(self, transaction_id: str) -> AhReceipt:
         self._require_authenticated()
         data = await self._graphql(
@@ -350,12 +377,25 @@ class AhConnectApiClient:
         details = (data or {}).get("posReceiptDetails") or {}
         from .models import AhReceiptItem
 
+        items = [
+            AhReceiptItem.from_api(p)
+            for p in details.get("products") or []
+        ]
+        try:
+            webshop_ids = await self.convert_pos_product_ids(
+                [item.product_id for item in items]
+            )
+        except AhApiError as err:
+            _LOGGER.warning(
+                "Failed to resolve receipt product webshop IDs: %s", err
+            )
+            webshop_ids = {}
+        for item in items:
+            item.webshop_id = webshop_ids.get(item.product_id, 0)
+
         receipt = AhReceipt(
             transaction_id=str(details.get("id", transaction_id)),
-            items=[
-                AhReceiptItem.from_api(p)
-                for p in details.get("products") or []
-            ],
+            items=items,
         )
         return receipt
 
